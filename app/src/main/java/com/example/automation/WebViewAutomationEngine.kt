@@ -155,6 +155,9 @@ class WebViewAutomationEngine(
     private var useSoftwareLayerFallback: Boolean = false
 
     @Volatile
+    private var lastRendererRecoveryAtMs: Long = 0L
+
+    @Volatile
     private var autoUploadSelfieArmed: Boolean = false
 
     @Volatile
@@ -418,21 +421,61 @@ class WebViewAutomationEngine(
         )
 
         private const val JS_SCROLL_IF_NEEDED = """
+          var resetHorizontalDrift = function(node) {
+            try {
+              if (window.scrollX && window.scrollX !== 0) {
+                window.scrollTo(0, window.scrollY || window.pageYOffset || 0);
+              }
+              if (document.documentElement && document.documentElement.scrollLeft) {
+                document.documentElement.scrollLeft = 0;
+              }
+              if (document.body && document.body.scrollLeft) {
+                document.body.scrollLeft = 0;
+              }
+              var cur = node ? node.parentElement : null;
+              while (cur && cur.nodeType === 1) {
+                if (cur.scrollLeft && cur.scrollLeft !== 0) {
+                  var cs = window.getComputedStyle(cur);
+                  if (cs && cs.overflowX !== 'auto' && cs.overflowX !== 'scroll') {
+                    cur.scrollLeft = 0;
+                  }
+                }
+                cur = cur.parentElement;
+              }
+            } catch(e) {}
+          };
           var scrollIfOffscreen = function(el) {
-            if (!el || !el.scrollIntoView) return;
+            if (!el || !el.getBoundingClientRect) return;
             try {
               var r = el.getBoundingClientRect();
               var vv = window.visualViewport;
               var ih = (vv && vv.height > 0) ? vv.height : (window.innerHeight || 800);
               if (!r || r.width <= 0 || r.height <= 0) return;
               if (r.top < 14 || r.bottom > ih - 14) {
-                el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+                var targetCenter = ih * 0.45;
+                var deltaY = (r.top + r.height / 2) - targetCenter;
+                var scrolledAncestor = false;
+                var cur = el.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                  var st = window.getComputedStyle(cur);
+                  if (st && (st.overflowY === 'auto' || st.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 4) {
+                    cur.scrollTop += deltaY;
+                    scrolledAncestor = true;
+                    break;
+                  }
+                  cur = cur.parentElement;
+                }
+                if (!scrolledAncestor) {
+                  window.scrollBy(0, deltaY);
+                }
               }
+              resetHorizontalDrift(el);
             } catch(e) {}
           };
           var safeFocusNoScroll = function(el) {
             if (!el || !el.focus) return;
             try { el.focus({ preventScroll: true }); } catch(e) { try { el.focus(); } catch(e2) {} }
+            resetHorizontalDrift(el);
           };
         """
 
@@ -495,8 +538,8 @@ class WebViewAutomationEngine(
     private fun applyRendererPriority(wv: WebView, important: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching {
-                val prio = if (important) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND
-                wv.setRendererPriorityPolicy(prio, false)
+                val prio = if (important) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_WAIVED
+                wv.setRendererPriorityPolicy(prio, !important)
             }
         }
     }
@@ -632,6 +675,10 @@ class WebViewAutomationEngine(
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                val liveUrl = view?.url.orEmpty().lowercase()
+                val staleBlank = lastTargetUrl.startsWith("http", ignoreCase = true) &&
+                    (liveUrl.isBlank() || liveUrl == "about:blank" || liveUrl.startsWith("https://localhost/"))
+                if (staleBlank) return
                 lastLoadProgress = newProgress
                 if (newProgress in 1..99) {
                     stateDetector.markHeartbeat("progress:$newProgress")
@@ -726,6 +773,14 @@ class WebViewAutomationEngine(
                         override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                             forward(url)
                         }
+
+                        override fun onRenderProcessGone(
+                            v: WebView?,
+                            detail: RenderProcessGoneDetail?
+                        ): Boolean {
+                            WebViewLifecycleManager.destroyWebView(v, emptyList(), rendererAlreadyGone = true)
+                            return true
+                        }
                     }
                 }
                 mainWv.postDelayed({
@@ -754,6 +809,13 @@ class WebViewAutomationEngine(
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                val lowerUrl = url.orEmpty().lowercase()
+                val staleBlankDuringHttp = lastTargetUrl.startsWith("http", ignoreCase = true) &&
+                    (lowerUrl.isBlank() || lowerUrl == "about:blank" || lowerUrl.startsWith("https://localhost/"))
+                if (staleBlankDuringHttp) {
+                    view?.setBackgroundColor(DARK_CANVAS_COLOR)
+                    return
+                }
                 isPageLoading = true
                 lastLoadProgress = 10
                 lastMainFrameError = null
@@ -769,8 +831,7 @@ class WebViewAutomationEngine(
                     }
                 }
                 if (!url.isNullOrBlank()) {
-                    val lowerU = url.lowercase()
-                    if (lowerU == "about:blank" || lowerU.startsWith("https://localhost/") || (lowerU.contains("meta.ai") && !lowerU.contains("auth.meta.com"))) {
+                    if (lowerUrl == "about:blank" || lowerUrl.startsWith("https://localhost/") || (lowerUrl.contains("meta.ai") && !lowerUrl.contains("auth.meta.com"))) {
                         view?.setBackgroundColor(DARK_CANVAS_COLOR)
                     }
                     val displayUrl = if (url.startsWith("https://localhost/")) "about:blank" else url
@@ -782,6 +843,12 @@ class WebViewAutomationEngine(
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 if (!url.isNullOrBlank()) {
                     val lowerU = url.lowercase()
+                    if (lastTargetUrl.startsWith("http", ignoreCase = true) &&
+                        (lowerU == "about:blank" || lowerU.startsWith("https://localhost/"))
+                    ) {
+                        view?.setBackgroundColor(DARK_CANVAS_COLOR)
+                        return
+                    }
                     val keepDark = lowerU == "about:blank" ||
                         lowerU.startsWith("https://localhost/") ||
                         (lowerU.contains("meta.ai") && !lowerU.contains("auth.meta.com"))
@@ -793,6 +860,13 @@ class WebViewAutomationEngine(
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                val lowerU = url.orEmpty().lowercase()
+                if (lastTargetUrl.startsWith("http", ignoreCase = true) &&
+                    (lowerU.isBlank() || lowerU == "about:blank" || lowerU.startsWith("https://localhost/"))
+                ) {
+                    view?.setBackgroundColor(DARK_CANVAS_COLOR)
+                    return
+                }
                 isPageLoading = false
                 lastLoadProgress = 100
                 stateDetector.markHeartbeat("page_finish:${url.orEmpty()}")
@@ -806,7 +880,6 @@ class WebViewAutomationEngine(
                     }
                 }
                 if (!url.isNullOrBlank()) {
-                    val lowerU = url.lowercase()
                     val keepDark = lowerU == "about:blank" ||
                         lowerU.startsWith("https://localhost/") ||
                         (lowerU.contains("meta.ai") && !lowerU.contains("auth.meta.com"))
@@ -844,6 +917,9 @@ class WebViewAutomationEngine(
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 isPageLoading = false
                 rendererGone = true
+                if (detail?.didCrash() == true) {
+                    useSoftwareLayerFallback = true
+                }
                 if (webView === view) {
                     webView = null
                 }
@@ -856,16 +932,20 @@ class WebViewAutomationEngine(
                     extensionRegisteredWebView = null
                     extensionScriptHandler = null
                 }
-                WebViewLifecycleManager.destroyWebView(view)
-                onRendererGoneCallback?.invoke()
+                WebViewLifecycleManager.destroyWebView(view, rendererAlreadyGone = true)
+                val now = System.currentTimeMillis()
+                if (!isStopped && now - lastRendererRecoveryAtMs >= 3_000L) {
+                    lastRendererRecoveryAtMs = now
+                    onRendererGoneCallback?.invoke()
+                }
                 return true
             }
         }
         webView = wv
         if (!wasRecovering && (wv.url.isNullOrBlank() || wv.url == "about:blank")) {
-            val tabOffsetMs = ((profileName?.lastOrNull()?.digitToIntOrNull() ?: 1) - 1).coerceIn(0, 3) * 20L
+            val tabOffsetMs = ((profileName?.lastOrNull()?.digitToIntOrNull() ?: 1) - 1).coerceIn(0, 3) * 120L
             wv.postDelayed({
-                if (webView === wv && isStopped && (wv.url.isNullOrBlank() || wv.url == "about:blank")) {
+                if (webView === wv && isStopped && !rendererGone && (wv.url.isNullOrBlank() || wv.url == "about:blank")) {
                     runCatching {
                         wv.loadDataWithBaseURL("https://localhost/", STANDBY_HTML, "text/html", "utf-8", null)
                     }
@@ -952,6 +1032,7 @@ class WebViewAutomationEngine(
     private suspend fun awaitMountedWebView(timeoutMs: Long = 7_500L): WebView {
         val deadline = System.currentTimeMillis() + timeoutMs
         var waitedForRecovery = false
+        var triggeredLazyRebuild = false
         while (System.currentTimeMillis() < deadline) {
             checkNotStopped()
             val wv = webView
@@ -963,6 +1044,13 @@ class WebViewAutomationEngine(
             }
             if (!intentionalRebuildInProgress) {
                 waitedForRecovery = true
+                if ((wv == null || rendererGone) && !triggeredLazyRebuild) {
+                    triggeredLazyRebuild = true
+                    lastRendererRecoveryAtMs = System.currentTimeMillis()
+                    onRequestWebViewRebuild?.let { cb ->
+                        withContext(Dispatchers.Main) { cb.invoke() }
+                    }
+                }
             }
             delay(80L)
         }
@@ -1392,6 +1480,8 @@ class WebViewAutomationEngine(
         val urlBefore = withContext(Dispatchers.Main) { wv.url.orEmpty().lowercase() }
         var startMs = System.currentTimeMillis()
         var retriedLoad = 0
+        var standbyRetries = 0
+        var rebuiltStuckBlank = false
         val loadWithHeaders: (WebView) -> Unit = { targetWv ->
             if (extraHeaders.isNotEmpty()) {
                 targetWv.loadUrl(url, extraHeaders)
@@ -1404,6 +1494,7 @@ class WebViewAutomationEngine(
             lastLoadProgress = 5
             lastMainFrameError = null
             lastMainFrameHttpStatus = 0
+            wv.stopLoading()
             wv.onResume()
             wv.evaluateJavascript("try{window.onbeforeunload=null;}catch(e){}", null)
             loadWithHeaders(wv)
@@ -1440,6 +1531,55 @@ class WebViewAutomationEngine(
             }
             val elapsed = System.currentTimeMillis() - startMs
             stateDetector.markHeartbeat("nav:${elapsed / 1500}")
+            val liveWvUrl = withContext(Dispatchers.Main) { curWv.url.orEmpty().lowercase() }
+            val stuckOnStandbyUrl = url.startsWith("http", ignoreCase = true) &&
+                (liveWvUrl.isBlank() || liveWvUrl == "about:blank" || liveWvUrl.startsWith("https://localhost/"))
+            if (stuckOnStandbyUrl && elapsed > 2_300L) {
+                if (standbyRetries < 2) {
+                    standbyRetries++
+                    withContext(Dispatchers.Main) {
+                        isPageLoading = true
+                        lastLoadProgress = 5
+                        lastMainFrameError = null
+                        lastMainFrameHttpStatus = 0
+                        curWv.stopLoading()
+                        curWv.onResume()
+                        loadWithHeaders(curWv)
+                    }
+                    startMs = System.currentTimeMillis()
+                    delay(220)
+                    continue
+                } else if (!rebuiltStuckBlank && onRequestWebViewRebuild != null) {
+                    rebuiltStuckBlank = true
+                    standbyRetries = 0
+                    intentionalRebuildInProgress = true
+                    try {
+                        withContext(Dispatchers.Main) { onRequestWebViewRebuild.invoke() }
+                        val rebuildDeadline = System.currentTimeMillis() + 5_000L
+                        while (System.currentTimeMillis() < rebuildDeadline && !isStopped) {
+                            val mounted = webView
+                            if (mounted != null && mounted !== curWv && !rendererGone) break
+                            delay(50L)
+                        }
+                    } finally {
+                        intentionalRebuildInProgress = false
+                    }
+                    val freshWv = webView
+                    if (freshWv != null && !rendererGone) {
+                        withContext(Dispatchers.Main) {
+                            isPageLoading = true
+                            lastLoadProgress = 5
+                            lastMainFrameError = null
+                            lastMainFrameHttpStatus = 0
+                            freshWv.onResume()
+                            loadWithHeaders(freshWv)
+                        }
+                    }
+                    startMs = System.currentTimeMillis()
+                    delay(180)
+                    continue
+                }
+            }
             if (retriedLoad < 4 && (lastMainFrameError != null || lastMainFrameHttpStatus >= 500 || (elapsed > 14_000L && !isPageLoading && lastLoadProgress < 35))) {
                 retriedLoad++
                 withContext(Dispatchers.Main) {
@@ -1477,12 +1617,40 @@ class WebViewAutomationEngine(
                     hasAccessDenied: hasAccessDenied,
                     hasRateLimit: hasRateLimit,
                     hasNetError: hasNetError,
-                    isStandby: href.startsWith('https://localhost/') || href === 'about:blank',
+                    isStandby: href.startsWith('https://localhost/') || href === 'about:blank' || href === '',
                     url: href
                   });
                 })();
                 """.trimIndent()
             )
+            if (readyInfo == null && elapsed > 4_800L && !rebuiltStuckBlank && onRequestWebViewRebuild != null) {
+                rebuiltStuckBlank = true
+                intentionalRebuildInProgress = true
+                try {
+                    withContext(Dispatchers.Main) { onRequestWebViewRebuild.invoke() }
+                    val rebuildDeadline = System.currentTimeMillis() + 5_000L
+                    while (System.currentTimeMillis() < rebuildDeadline && !isStopped) {
+                        val mounted = webView
+                        if (mounted != null && mounted !== curWv && !rendererGone) break
+                        delay(50L)
+                    }
+                } finally {
+                    intentionalRebuildInProgress = false
+                }
+                webView?.let { freshWv ->
+                    withContext(Dispatchers.Main) {
+                        isPageLoading = true
+                        lastLoadProgress = 5
+                        lastMainFrameError = null
+                        lastMainFrameHttpStatus = 0
+                        freshWv.onResume()
+                        loadWithHeaders(freshWv)
+                    }
+                }
+                startMs = System.currentTimeMillis()
+                delay(180)
+                continue
+            }
             if (readyInfo != null) {
                 if (readyInfo.optBoolean("hasAccessDenied", false)) {
                     isPageLoading = false
@@ -1506,6 +1674,21 @@ class WebViewAutomationEngine(
                     continue
                 }
                 val isStandby = readyInfo.optBoolean("isStandby", false)
+                if (isStandby && url.startsWith("http", ignoreCase = true) && elapsed > 2_000L && standbyRetries < 3) {
+                    standbyRetries++
+                    withContext(Dispatchers.Main) {
+                        isPageLoading = true
+                        lastLoadProgress = 5
+                        lastMainFrameError = null
+                        lastMainFrameHttpStatus = 0
+                        curWv.stopLoading()
+                        curWv.onResume()
+                        loadWithHeaders(curWv)
+                    }
+                    startMs = System.currentTimeMillis()
+                    delay(220)
+                    continue
+                }
                 val ready = readyInfo.optBoolean("ready", false)
                 val interactive = readyInfo.optBoolean("interactive", false)
                 val hasContent = readyInfo.optBoolean("hasContent", false)
@@ -2027,7 +2210,20 @@ class WebViewAutomationEngine(
               var cy0 = r.top + r.height / 2 - oy;
               var scrolled = false;
               if (cy0 < 14 || cy0 > ih - 14) {
-                if (clickable.scrollIntoView) clickable.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+                var deltaY = (r.top + r.height / 2) - (ih * 0.45);
+                var scrolledAnc = false;
+                var cur = clickable.parentElement;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                  var st = window.getComputedStyle(cur);
+                  if (st && (st.overflowY === 'auto' || st.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight + 4) {
+                    cur.scrollTop += deltaY;
+                    scrolledAnc = true;
+                    break;
+                  }
+                  cur = cur.parentElement;
+                }
+                if (!scrolledAnc) window.scrollBy(0, deltaY);
+                if (window.scrollX) window.scrollTo(0, window.scrollY || 0);
                 scrolled = true;
                 r = clickable.getBoundingClientRect();
                 vv = window.visualViewport;
@@ -2473,9 +2669,10 @@ class WebViewAutomationEngine(
                 var r = el.getBoundingClientRect();
                 var vv = window.visualViewport;
                 var ih = (vv && vv.height > 0) ? vv.height : window.innerHeight;
-                var iw = (vv && vv.width > 0) ? vv.width : window.innerWidth;
                 if (r.top < 14 || r.bottom > ih - 14) {
-                  if (el.scrollIntoView) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+                  var deltaY = (r.top + r.height / 2) - (ih * 0.45);
+                  window.scrollBy(0, deltaY);
+                  if (window.scrollX) window.scrollTo(0, window.scrollY || 0);
                 }
               };
 
@@ -2618,8 +2815,10 @@ class WebViewAutomationEngine(
                       var iw = (vv && vv.width > 0) ? vv.width : window.innerWidth;
                       var ih = (vv && vv.height > 0) ? vv.height : window.innerHeight;
                       var needsScroll = (r.top < 14 || r.bottom > ih - 14);
-                      if (needsScroll && match.scrollIntoView) {
-                        match.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+                      if (needsScroll) {
+                        var deltaY = (r.top + r.height / 2) - (ih * 0.45);
+                        window.scrollBy(0, deltaY);
+                        if (window.scrollX) window.scrollTo(0, window.scrollY || 0);
                         r = match.getBoundingClientRect();
                       }
                       var cx = r.left + r.width / 2;
@@ -2754,7 +2953,20 @@ class WebViewAutomationEngine(
                       var ih = (vv && vv.height > 0) ? vv.height : window.innerHeight;
                       var r = target.getBoundingClientRect();
                       if (r.top < 14 || r.bottom > ih - 14) {
-                        if (target.scrollIntoView) target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+                        var deltaY2 = (r.top + r.height / 2) - (ih * 0.45);
+                        var sc = target.parentElement;
+                        var didSc = false;
+                        while (sc && sc !== document.body) {
+                          var cs = window.getComputedStyle(sc);
+                          if (cs && (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && sc.scrollHeight > sc.clientHeight + 4) {
+                            sc.scrollTop += deltaY2;
+                            didSc = true;
+                            break;
+                          }
+                          sc = sc.parentElement;
+                        }
+                        if (!didSc) window.scrollBy(0, deltaY2);
+                        if (window.scrollX) window.scrollTo(0, window.scrollY || 0);
                         r = target.getBoundingClientRect();
                       }
                       if (r.width < 12 || r.height < 12 || r.bottom <= 0 || r.top >= ih) {
@@ -3163,9 +3375,9 @@ class WebViewAutomationEngine(
         }
     }
 
-    private suspend fun fillOtpCode(code: String) {
+    private suspend fun fillOtpCode(code: String): Boolean {
         val codeQuoted = JSONObject.quote(code)
-        repeat(3) { attempt ->
+        repeat(4) { attempt ->
             checkNotStopped()
             val res = evalJsJson(
                 """
@@ -3189,15 +3401,33 @@ class WebViewAutomationEngine(
                     return out;
                   };
                   var isRendered = function(n) {
-                    if (!n) return false;
+                    if (!n || !n.isConnected) return false;
+                    if (n.closest && n.closest('[aria-hidden="true"], [inert]')) return false;
                     var cur = n;
                     while (cur && cur.nodeType === 1) {
                       var st = window.getComputedStyle(cur);
-                      if (st.display === 'none' || st.visibility === 'hidden') return false;
+                      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
                       cur = cur.parentElement;
                     }
                     var r = n.getBoundingClientRect();
                     return r && r.width > 4 && r.height > 4;
+                  };
+                  var getFieldMeta = function(el) {
+                    var labelTxt = '';
+                    try {
+                      if (el.id) {
+                        var forLbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                        if (forLbl) labelTxt += ' ' + (forLbl.innerText || forLbl.textContent || '');
+                      }
+                      var lbl = el.closest && el.closest('label');
+                      if (lbl) labelTxt += ' ' + (lbl.innerText || lbl.textContent || '');
+                      var wrap = el.parentElement;
+                      if (wrap && !labelTxt.trim()) {
+                        var wt = (wrap.innerText || wrap.textContent || '');
+                        if (wt.length <= 60) labelTxt += ' ' + wt;
+                      }
+                    } catch(e) {}
+                    return ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '') + ' ' + labelTxt).toLowerCase();
                   };
                   var uLower = (window.location.href || '').toLowerCase();
                   var isLoginContactInput = function(el) {
@@ -3207,7 +3437,7 @@ class WebViewAutomationEngine(
                     var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
                     var im = (el.getAttribute('inputmode') || '').toLowerCase();
                     var role = (el.getAttribute('role') || '').toLowerCase();
-                    var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                    var meta = getFieldMeta(el);
                     if (ac === 'one-time-code' || el.maxLength === 1 || el.maxLength === 6) return false;
                     if (meta.includes('code') || meta.includes('otp') || meta.includes('verification') || meta.includes('digit')) return false;
                     if (role === 'searchbox' || role === 'combobox') return true;
@@ -3231,6 +3461,7 @@ class WebViewAutomationEngine(
                       el.dispatchEvent(new win.Event('input', { bubbles: true }));
                     }
                     el.dispatchEvent(new win.Event('change', { bubbles: true }));
+                    try { el.dispatchEvent(new win.Event('blur', { bubbles: true })); } catch(e) {}
                   };
 
                   var allInputs = queryDeep('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"])')
@@ -3240,13 +3471,16 @@ class WebViewAutomationEngine(
                   var otpNamed = allInputs.filter(function(el) {
                     var ac = (el.getAttribute('autocomplete') || '').toLowerCase();
                     var im = (el.getAttribute('inputmode') || '').toLowerCase();
-                    var meta = ((el.name || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                    var meta = getFieldMeta(el);
                     return ac === 'one-time-code' || im === 'numeric' || el.maxLength === 6 || meta.includes('code') || meta.includes('otp') || meta.includes('verification') || meta.includes('digit');
                   });
 
                   var isOtpPrompt = bodyLower.includes('enter your code') ||
+                    bodyLower.includes('enter code') ||
                     bodyLower.includes('confirmation code') ||
                     bodyLower.includes('6-digit code') ||
+                    bodyLower.includes('get your code') ||
+                    bodyLower.includes('authentication app') ||
                     bodyLower.includes('check your email') ||
                     bodyLower.includes('we sent a code') ||
                     bodyLower.includes('verify your email') ||
@@ -3276,7 +3510,7 @@ class WebViewAutomationEngine(
                     return JSON.stringify({ ok: joined === otp, count: targetBoxes.length, mode: 'multi' });
                   }
 
-                  var single = otpNamed[0] || allInputs[0];
+                  var single = otpNamed[0] || allInputs[allInputs.length - 1] || allInputs[0];
                   if (single) {
                     scrollIfOffscreen(single);
                     safeFocusNoScroll(single);
@@ -3285,21 +3519,21 @@ class WebViewAutomationEngine(
                       setVal(single, '');
                     }
                     setVal(single, otp);
-                    if (String(single.value || '').trim() !== otp) {
+                    if (String(single.value || '').replace(/\s+/g, '') !== otp) {
                       try {
                         var dt = new DataTransfer();
                         dt.setData('text/plain', otp);
                         single.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
                       } catch(e) {}
                     }
-                    return JSON.stringify({ ok: String(single.value || '').trim() === otp, count: allInputs.length, mode: 'single' });
+                    return JSON.stringify({ ok: String(single.value || '').replace(/\s+/g, '') === otp, count: allInputs.length, mode: 'single' });
                   }
                   return JSON.stringify({ ok: false, count: 0, mode: 'none' });
                 })();
                 """.trimIndent()
             )
             if (res?.optString("mode") == "wrong_screen") {
-                return
+                return false
             }
             waitTick(80L)
             val confirmEnabled = evalJsJson(
@@ -3341,17 +3575,18 @@ class WebViewAutomationEngine(
                   });
                   var inputs = queryDeep('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"])')
                     .filter(function(el) { return !isLoginContactInput(el); });
-                  var digits = inputs.map(function(i) { return (i.value || '').trim(); }).join('');
+                  var digits = inputs.map(function(i) { return (i.value || '').replace(/\s+/g, '').trim(); }).join('');
                   var enabled = c ? (!c.disabled && c.getAttribute('aria-disabled') !== 'true') : false;
                   return JSON.stringify({ digitsOk: digits.includes($codeQuoted), enabled: enabled });
                 })();
                 """.trimIndent()
             )
             if (res?.optBoolean("ok") == true &&
-                confirmEnabled?.optBoolean("digitsOk") == true &&
-                confirmEnabled.optBoolean("enabled")
+                confirmEnabled?.optBoolean("digitsOk") == true
             ) {
-                return
+                if (confirmEnabled.optBoolean("enabled") || attempt >= 1) {
+                    return true
+                }
             }
 
             // Native Android KeyEvent typing fallback: only if a real OTP input exists
@@ -3375,11 +3610,11 @@ class WebViewAutomationEngine(
                     return out;
                   };
                   var isRendered = function(n) {
-                    if (!n) return false;
+                    if (!n || !n.isConnected) return false;
                     var cur = n;
                     while (cur && cur.nodeType === 1) {
                       var st = window.getComputedStyle(cur);
-                      if (st.display === 'none' || st.visibility === 'hidden') return false;
+                      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
                       cur = cur.parentElement;
                     }
                     var r = n.getBoundingClientRect();
@@ -3419,7 +3654,7 @@ class WebViewAutomationEngine(
                     var im = (el.getAttribute('inputmode') || '').toLowerCase();
                     var meta = ((el.name || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '')).toLowerCase();
                     return ac === 'one-time-code' || im === 'numeric' || el.maxLength === 1 || el.maxLength === 6 || meta.includes('code') || meta.includes('otp');
-                  }) || inputs[0];
+                  }) || inputs[inputs.length - 1] || inputs[0];
                   if (target) {
                     $JS_SCROLL_IF_NEEDED
                     scrollIfOffscreen(target);
@@ -3467,7 +3702,7 @@ class WebViewAutomationEngine(
                   };
                   var inputs = queryDeep('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"])')
                     .filter(function(el) { return !isLoginContactInput(el); });
-                  var digits = inputs.map(function(i) { return (i.value || '').trim(); }).join('');
+                  var digits = inputs.map(function(i) { return (i.value || '').replace(/\s+/g, '').trim(); }).join('');
                   var btns = queryDeep('button, [role="button"], input[type="submit"]');
                   var c = btns.find(function(b) {
                     var t = (b.innerText || b.textContent || b.value || '').trim().toLowerCase();
@@ -3478,11 +3713,12 @@ class WebViewAutomationEngine(
                 })();
                 """.trimIndent()
             )
-            if (afterKeys?.optBoolean("digitsOk") == true || afterKeys?.optBoolean("enabled") == true) {
-                return
+            if (afterKeys?.optBoolean("digitsOk") == true) {
+                return true
             }
-            if (attempt < 2) waitTick(180L)
+            if (attempt < 3) waitTick(160L)
         }
+        return false
     }
 
     private suspend fun isSms2FaSelected(): Boolean {
@@ -8606,7 +8842,11 @@ class WebViewAutomationEngine(
 
                     val nowMs = System.currentTimeMillis()
                     if (totp != lastSubmittedTotp) {
-                        fillOtpCode(totp)
+                        val entered = fillOtpCode(totp)
+                        if (!entered) {
+                            waitTick(140L)
+                            continue
+                        }
                         lastSubmittedTotp = totp
                         submittedOnce = true
                         onLog("Entered 2FA TOTP code: $totp", false)
@@ -8640,7 +8880,21 @@ class WebViewAutomationEngine(
                                 waitTick(180L)
                             }
                         }
-                    } else if (nowMs - lastSubmitAtMs >= 2_800L) {
+                    } else if (nowMs - lastSubmitAtMs >= 2_400L) {
+                        // Verify the input still holds totp; if cleared by React re-render, re-enter immediately
+                        val stillHolds = evalJsString(
+                            """
+                            (function() {
+                              var ins = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"])'));
+                              var joined = ins.map(function(i) { return (i.value || '').replace(/\s+/g, '').trim(); }).join('');
+                              return joined.includes(${JSONObject.quote(totp)}) ? 'yes' : 'no';
+                            })();
+                            """.trimIndent()
+                        )
+                        if (stillHolds == "no") {
+                            lastSubmittedTotp = ""
+                            continue
+                        }
                         val verifyClick = runCatching { clickElement(submitBtnTargets, 650L) }.getOrNull()
                         lastSubmitAtMs = System.currentTimeMillis()
                         if (verifyClick != null && waitForElement(doneTargets, 65L) == null && waitForElement(codeInputSelectors, 55L) != null) {
@@ -8652,7 +8906,7 @@ class WebViewAutomationEngine(
                                 tapWebViewAtCssPoint(cx, cy, iw, ih)
                             }
                         }
-                        waitTick(250L)
+                        waitTick(240L)
                     } else {
                         waitTick(90L)
                     }
@@ -8756,24 +9010,34 @@ class WebViewAutomationEngine(
                     "Reload page",
                     "Page isn't available"
                 )
-                val deadline = System.currentTimeMillis() + 35_000L
+                val deletedConfirmTargets = listOf(
+                    "Email address deleted",
+                    "Email deleted",
+                    "Your email address has been deleted",
+                    "removed from your account",
+                    "you've deleted"
+                )
+                val deadline = System.currentTimeMillis() + 38_000L
                 var jsClickCount = 0
+                var deleteSubmittedAtMs = 0L
+                var disabledModalSinceMs = 0L
+                var verifiedReloadCount = 0
                 while (System.currentTimeMillis() < deadline) {
                     checkNotStopped()
-                    if (waitForElement(listOf("Email address deleted", "Email deleted", "Your email address has been deleted"), 75L) != null) {
+                    if (waitForElement(deletedConfirmTargets, 70L) != null) {
                         ctx.emailDeleted = true
                         onLog("Deleted email from Meta account.", false)
                         return
                     }
-                    if (waitForElement(pageUnavailableTargets, 70L) != null) {
+                    if (waitForElement(pageUnavailableTargets, 65L) != null) {
                         ctx.emailDeleted = true
                         onLog("Email deleted (Meta showed Reload page); saving account & clearing session...", false)
                         return
                     }
                     val curUrl = getWebViewUrl()
                     if (curUrl.contains("contact_points", ignoreCase = true) &&
-                        waitForElement(listOf("Add new contact", "Add a new contact"), 70L) != null &&
-                        waitForElement(listOf(ctx.email, ctx.email.lowercase()), 70L) == null
+                        waitForElement(listOf("Add new contact", "Add a new contact"), 65L) != null &&
+                        waitForElement(listOf(ctx.email, ctx.email.lowercase()), 65L) == null
                     ) {
                         ctx.emailDeleted = true
                         onLog("Deleted email from Meta account.", false)
@@ -8781,18 +9045,28 @@ class WebViewAutomationEngine(
                     }
                     if (jsClickCount > 0 &&
                         !curUrl.contains("contact_points", ignoreCase = true) &&
-                        waitForElement(listOf("Enter your password", "Enter password instead", "Log in", "Authentication app"), 75L) != null
+                        waitForElement(listOf("Enter your password", "Enter password instead", "Log in", "Authentication app"), 70L) != null
                     ) {
                         ctx.emailDeleted = true
                         onLog("Email deleted; Meta prompted re-authentication.", false)
                         return
                     }
-                    if (waitForElement(listOf("input[type=\"password\"]", "re-enter your password"), 75L) != null) {
+                    if (waitForElement(listOf("input[type=\"password\"]", "re-enter your password"), 70L) != null) {
+                        disabledModalSinceMs = 0L
+                        deleteSubmittedAtMs = 0L
                         fillPasswordFieldIfVisible()
                         runCatching { clickElement(listOf("Continue", "Next", "Submit", "button[type=\"submit\"]"), 900L) }
-                        waitTick(180L)
+                        waitTick(220L)
                         continue
                     }
+
+                    // If we recently clicked Delete, wait cleanly in tight checks for Meta response instead of spam-clicking
+                    val nowMs = System.currentTimeMillis()
+                    if (deleteSubmittedAtMs > 0L && nowMs - deleteSubmittedAtMs < 2_800L) {
+                        waitTick(110L)
+                        continue
+                    }
+
                     val deleteInfo = evalJsJson(
                         """
                         (function() {
@@ -8814,18 +9088,22 @@ class WebViewAutomationEngine(
                             return out;
                           };
                           var isVisible = function(n) {
-                            if (!n) return false;
+                            if (!n || !n.isConnected) return false;
                             var cur = n;
                             while (cur && cur.nodeType === 1) {
                               var st = window.getComputedStyle(cur);
-                              if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
                               cur = cur.parentElement;
                             }
                             var r = n.getBoundingClientRect();
                             return r.width >= 20 && r.height >= 16;
                           };
                           var isEnabled = function(n) {
-                            return !n.disabled && n.getAttribute('aria-disabled') !== 'true' && !(n.closest && n.closest('[aria-disabled="true"]'));
+                            if (!n || n.disabled || n.hasAttribute('disabled') || n.getAttribute('aria-disabled') === 'true') return false;
+                            if (n.closest && n.closest('[aria-disabled="true"], [aria-busy="true"]')) return false;
+                            var st = window.getComputedStyle(n);
+                            if (st && (st.pointerEvents === 'none' || parseFloat(st.opacity || '1') < 0.72)) return false;
+                            return !n.querySelector('[role="progressbar"], [aria-busy="true"]');
                           };
                           var getLabel = function(n) {
                             return (n.innerText || n.textContent || n.value || n.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -8841,9 +9119,17 @@ class WebViewAutomationEngine(
                             return n === topEl || n.contains(topEl) || topEl.contains(n);
                           };
 
-                          var primaryBtns = queryDeep('button, [role="button"], input[type="submit"], input[type="button"], a[role="button"], [tabindex="0"]')
-                            .filter(function(b) { return isVisible(b) && isEnabled(b); });
+                          var bodyLower = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').toLowerCase();
+                          var hasDeleteModal = bodyLower.includes('delete email address?') || bodyLower.includes('no longer be able to use this email');
+                          var hasBusySpinner = !!document.querySelector('[role="dialog"] [role="progressbar"], [role="dialog"] [aria-busy="true"]');
+                          var allBtns = queryDeep('button, [role="button"], input[type="submit"], input[type="button"], a[role="button"], [tabindex="0"]')
+                            .filter(isVisible);
+                          var hasDisabledDelete = allBtns.some(function(b) {
+                            var l = getLabel(b);
+                            return (l === 'delete' || l === 'delete email' || l === 'delete email address') && !isEnabled(b);
+                          });
 
+                          var primaryBtns = allBtns.filter(isEnabled);
                           var targets = ['delete', 'delete email', 'delete email address', 'remove', 'confirm'];
                           var hit = null;
 
@@ -8871,7 +9157,14 @@ class WebViewAutomationEngine(
                             });
                             if (fuzzy.length > 0) hit = fuzzy[fuzzy.length - 1];
                           }
-                          if (!hit) return JSON.stringify({ ok: false });
+                          if (!hit) {
+                            return JSON.stringify({
+                              ok: false,
+                              hasDeleteModal: hasDeleteModal,
+                              hasDisabledDelete: hasDisabledDelete,
+                              hasBusySpinner: hasBusySpinner
+                            });
+                          }
 
                           scrollIfOffscreen(hit);
                           safeFocusNoScroll(hit);
@@ -8901,7 +9194,9 @@ class WebViewAutomationEngine(
                         """.trimIndent()
                     )
                     if (deleteInfo?.optBoolean("ok") == true) {
+                        disabledModalSinceMs = 0L
                         jsClickCount++
+                        deleteSubmittedAtMs = System.currentTimeMillis()
                         val cx = deleteInfo.optDouble("cx", -1.0)
                         val cy = deleteInfo.optDouble("cy", -1.0)
                         val iw = deleteInfo.optDouble("iw", 0.0)
@@ -8910,16 +9205,59 @@ class WebViewAutomationEngine(
                             onLog("Tapping Delete button natively...", false)
                             tapWebViewAtCssPoint(cx, cy, iw, ih)
                         }
+                        waitTick(280L)
+                        continue
+                    }
+
+                    val modalStuckDisabled = deleteInfo?.optBoolean("hasDisabledDelete") == true ||
+                        (deleteInfo?.optBoolean("hasDeleteModal") == true && deleteInfo.optBoolean("hasBusySpinner"))
+                    if (modalStuckDisabled) {
+                        if (disabledModalSinceMs == 0L) {
+                            disabledModalSinceMs = nowMs
+                        } else if (nowMs - disabledModalSinceMs >= 6_500L && verifiedReloadCount < 2) {
+                            verifiedReloadCount++
+                            disabledModalSinceMs = 0L
+                            deleteSubmittedAtMs = 0L
+                            jsClickCount = 0
+                            onLog("Delete dialog stalled disabled — verifying email removal on Contact info...", false)
+                            navigateAndWait("https://accountscenter.meta.com/personal_info/contact_points", 50L)
+                            waitTick(180L)
+                            val stillListed = waitForElement(listOf(ctx.email, ctx.email.lowercase()), 180L) != null
+                            if (!stillListed) {
+                                ctx.emailDeleted = true
+                                onLog("Verified email deleted from Meta account.", false)
+                                return
+                            }
+                            runContactMobileStep(AutomationStep.CLICK_EMAIL_CONTACT, ctx, onLog)
+                            runContactMobileStep(AutomationStep.CLICK_DELETE_EMAIL_OPTION, ctx, onLog)
+                            continue
+                        }
                         waitTick(220L)
                         continue
                     }
-                    val closeBtn = waitForElement(listOf("Close", "Done"), 75L)
+                    disabledModalSinceMs = 0L
+
+                    val closeBtn = waitForElement(listOf("Close", "Done"), 70L)
                     if (closeBtn != null) {
                         runCatching { clickElement(listOf(closeBtn), 750L) }
                         waitTick(140L)
                         continue
                     }
-                    delay(45L)
+                    // Check if we're back on contact_points with email row still visible -> re-open delete option
+                    if (curUrl.contains("contact_points", ignoreCase = true) &&
+                        deleteInfo?.optBoolean("hasDeleteModal") != true &&
+                        waitForElement(listOf(ctx.email, ctx.email.lowercase()), 65L) != null
+                    ) {
+                        val delOpt = waitForElement(listOf("Delete email", "Delete email address", "Remove email"), 70L)
+                        if (delOpt != null) {
+                            runCatching { clickElement(listOf(delOpt), 800L) }
+                        } else {
+                            runCatching { clickElement(listOf(ctx.email, ctx.email.lowercase()), 800L) }
+                        }
+                        waitTick(180L)
+                        continue
+                    }
+                    delay(65L)
                 }
                 throw IllegalStateException("Timed out confirming email deletion")
             }

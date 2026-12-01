@@ -1,6 +1,7 @@
 package com.example.automation
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
@@ -31,9 +32,32 @@ object WebViewLifecycleManager {
         }
     }
 
+    private val destroyedWebViews: MutableSet<WebView> =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap())
+        )
+
+    fun isSoftwareFallbackRecommended(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        if (am?.isLowRamDevice == true) return true
+        val hw = Build.HARDWARE.lowercase()
+        val fp = Build.FINGERPRINT.lowercase()
+        val prod = Build.PRODUCT.lowercase()
+        val isEmu = hw.contains("ranchu") || hw.contains("goldfish") ||
+            fp.startsWith("generic") || fp.startsWith("unknown") ||
+            prod.contains("sdk") || prod.contains("emulator")
+        if (!isEmu) return false
+        val hasRenderNode = runCatching {
+            val dri = java.io.File("/dev/dri")
+            dri.isDirectory && (dri.listFiles()?.any { it.name.startsWith("renderD") } == true)
+        }.getOrDefault(false)
+        return !hasRenderNode
+    }
+
     /**
      * Configures a WebView for smooth, memory-safe multi-tab automation:
-     * - Native Chromium hardware rendering (LAYER_TYPE_NONE avoids extra GPU FBO blackouts across 4 tabs)
+     * - Native Chromium hardware rendering (LAYER_TYPE_NONE avoids extra GPU FBO blackouts across 4 tabs),
+     *   falling back automatically to software layer on headless emulators lacking /dev/dri render nodes
      * - High render priority & standard HTTP cache so 4 tabs share static CDN bundles without stalling
      * - Keeps images enabled so Meta logos & reCAPTCHA challenge tiles always render cleanly
      * - Restricts auto-playing video/audio media to save RAM & CPU
@@ -45,8 +69,9 @@ object WebViewLifecycleManager {
         useHardwareLayer: Boolean = true
     ) {
         initGlobalDefaults()
+        val effectiveHardware = useHardwareLayer && !isSoftwareFallbackRecommended(wv.context)
         wv.setLayerType(
-            if (useHardwareLayer) View.LAYER_TYPE_NONE else View.LAYER_TYPE_SOFTWARE,
+            if (effectiveHardware) View.LAYER_TYPE_NONE else View.LAYER_TYPE_SOFTWARE,
             null
         )
         wv.overScrollMode = View.OVER_SCROLL_NEVER
@@ -78,6 +103,9 @@ object WebViewLifecycleManager {
             blockNetworkImage = blockHeavyMedia
             mediaPlaybackRequiresUserGesture = true
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                offscreenPreRaster = false
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 isAlgorithmicDarkeningAllowed = false
             }
@@ -104,7 +132,8 @@ object WebViewLifecycleManager {
         if (wv == null) return
         TabThreadPool.runOnUiThread {
             runCatching {
-                val targetLayer = if (useSoftwareFallback) {
+                val forceSoftware = useSoftwareFallback || isSoftwareFallbackRecommended(wv.context)
+                val targetLayer = if (forceSoftware) {
                     View.LAYER_TYPE_SOFTWARE
                 } else {
                     View.LAYER_TYPE_NONE
@@ -119,13 +148,15 @@ object WebViewLifecycleManager {
 
     /**
      * Cleanly tears down and destroys an unused, stopped, or detached WebView on the Main thread
-     * so native Chromium renderer memory is immediately reclaimed.
+     * so native Chromium renderer memory is immediately reclaimed without double-destroy races.
      */
     fun destroyWebView(
         wv: WebView?,
-        bridgeNames: List<String> = listOf("__AT_EXT_BRIDGE__")
+        bridgeNames: List<String> = listOf("__AT_EXT_BRIDGE__"),
+        rendererAlreadyGone: Boolean = false
     ) {
         if (wv == null) return
+        if (!destroyedWebViews.add(wv)) return
         TabThreadPool.runOnUiThread {
             runCatching {
                 bridgeNames.forEach { bridge ->
@@ -133,10 +164,12 @@ object WebViewLifecycleManager {
                 }
                 wv.webChromeClient = null
                 wv.webViewClient = WebViewClient()
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                wv.clearHistory()
-                wv.onPause()
+                if (!rendererAlreadyGone) {
+                    runCatching { wv.stopLoading() }
+                    runCatching { wv.loadUrl("about:blank") }
+                    runCatching { wv.clearHistory() }
+                    runCatching { wv.onPause() }
+                }
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.removeAllViews()
                 wv.destroy()

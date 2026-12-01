@@ -597,6 +597,7 @@ class ExtensionManager private constructor(context: Context) {
         Handler(Looper.getMainLooper()).post {
             runCatching {
                 val wv = WebView(appContext)
+                wv.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
                 wv.settings.javaScriptEnabled = true
                 wv.settings.domStorageEnabled = true
                 wv.addJavascriptInterface(ExtensionJsBridge(-1, this), "__AT_EXT_BRIDGE__")
@@ -606,6 +607,18 @@ class ExtensionManager private constructor(context: Context) {
                         view: WebView?,
                         request: WebResourceRequest?
                     ): WebResourceResponse? = interceptRequest(request)
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: android.webkit.RenderProcessGoneDetail?
+                    ): Boolean {
+                        runCatching {
+                            view?.removeJavascriptInterface("__AT_EXT_BRIDGE__")
+                            (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                            view?.destroy()
+                        }
+                        return true
+                    }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         val extIdQuoted = JSONObject.quote(ext.id)
@@ -636,6 +649,7 @@ class ExtensionManager private constructor(context: Context) {
                         view?.evaluateJavascript(runner, null)
                         Handler(Looper.getMainLooper()).postDelayed({
                             runCatching {
+                                wv.removeJavascriptInterface("__AT_EXT_BRIDGE__")
                                 wv.stopLoading()
                                 wv.destroy()
                             }

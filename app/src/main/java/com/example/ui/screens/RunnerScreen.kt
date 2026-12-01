@@ -258,6 +258,13 @@ private class TabWebContainer(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(AndroidColor.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(context.dpPx(12f), 0, context.dpPx(12f), 0)
+            layoutParams = LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             text = "Connecting..."
         }
         loadingVeil = LinearLayout(context).apply {
@@ -331,8 +338,8 @@ private class TabWebContainer(
         var changed = false
         if (splitScaleActive) {
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            // Target ~360dp logical width while capping scale >= 0.64f so GPU tile memory stays small and avoids black screens
-            val desiredScale = (sw / (360f * density)).coerceIn(0.64f, 1.0f)
+            // Target ~360dp logical width while keeping scale >= 0.58f so Chromium tile memory stays safe on emulators
+            val desiredScale = (sw / (360f * density)).coerceIn(0.58f, 1.0f)
             val targetW = (sw / desiredScale).roundToInt().coerceAtLeast(sw)
             val targetH = (sh / desiredScale).roundToInt().coerceAtLeast(sh)
             val lp = (wv.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(targetW, targetH).also { changed = true }
@@ -342,6 +349,8 @@ private class TabWebContainer(
                 wv.layoutParams = lp
                 changed = true
             }
+            wv.isHorizontalScrollBarEnabled = false
+            wv.overScrollMode = View.OVER_SCROLL_NEVER
             if (wv.pivotX != 0f) { wv.pivotX = 0f; changed = true }
             if (wv.pivotY != 0f) { wv.pivotY = 0f; changed = true }
             if (wv.scaleX != desiredScale) { wv.scaleX = desiredScale; changed = true }
@@ -376,9 +385,10 @@ private class TabWebContainer(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
+        maxLines = 1
         setTextColor(fgColor)
         setPadding(context.dpPx(4f), context.dpPx(2f), context.dpPx(4f), context.dpPx(2f))
-        minWidth = context.dpPx(24f)
+        minWidth = context.dpPx(32f)
         background = GradientDrawable().apply {
             setColor(bgColor)
             cornerRadius = context.dpPx(5f).toFloat()
@@ -759,7 +769,7 @@ fun RunnerScreen(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 48.dp)
+                                    .height(50.dp)
                                     .clip(cardShape)
                                     .background(
                                         if (isSelected) {
@@ -808,13 +818,16 @@ fun RunnerScreen(
                                                     fontSize = 11.5.sp
                                                 ),
                                                 color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = if (tab.isRunning) tab.currentStep.label else "Idle",
                                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                                                 color = if (tab.isRunning) accentBright else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                                                 maxLines = 1,
+                                                softWrap = false,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
@@ -914,7 +927,9 @@ fun RunnerScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -948,7 +963,9 @@ fun RunnerScreen(
                                 Text(
                                     text = "T${safeIndex + 1}",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = tabAccentBright
+                                    color = tabAccentBright,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -962,6 +979,7 @@ fun RunnerScreen(
                                 ),
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
@@ -969,6 +987,7 @@ fun RunnerScreen(
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -983,7 +1002,7 @@ fun RunnerScreen(
                             color = if (activeExtensionCount > 0) VioletContainer.copy(alpha = 0.72f) else MidnightDeep.copy(alpha = 0.65f),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .height(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .border(
                                     1.dp,
@@ -1017,7 +1036,7 @@ fun RunnerScreen(
                             color = if (isSplitView) EmeraldContainer.copy(alpha = 0.65f) else CyanContainer.copy(alpha = 0.65f),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .height(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .border(
                                     1.dp,
@@ -1453,7 +1472,9 @@ fun RunnerScreen(
                 )
                 Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -1471,7 +1492,9 @@ fun RunnerScreen(
                             Text(
                                 text = "T${safeIndex + 1} LOG",
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = tabAccentBright
+                                color = tabAccentBright,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             Surface(
                                 color = tabContainerAccent.copy(alpha = 0.7f),
@@ -1481,6 +1504,8 @@ fun RunnerScreen(
                                     text = "${activeLogs.size}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = tabAccentBright,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
                             }
@@ -1490,24 +1515,28 @@ fun RunnerScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (lastLog.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (activeLogs.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { onClearTabLogs(safeIndex) },
-                                    modifier = Modifier.testTag("clear_logs_button")
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.DeleteSweep,
-                                        contentDescription = "Clear tab logs",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+                            IconButton(
+                                onClick = { onClearTabLogs(safeIndex) },
+                                enabled = activeLogs.isNotEmpty(),
+                                modifier = Modifier.testTag("clear_logs_button")
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.DeleteSweep,
+                                    contentDescription = "Clear tab logs",
+                                    tint = if (activeLogs.isNotEmpty()) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)
+                                    },
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                             IconButton(
                                 onClick = { logsExpanded = !logsExpanded },
