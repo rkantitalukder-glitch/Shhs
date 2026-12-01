@@ -1515,10 +1515,13 @@ class WebViewAutomationEngine(
                 val sameUrlAsBefore = urlBefore.isNotBlank() &&
                     currentUrl.substringBefore('?') == urlBefore.substringBefore('?') &&
                     !urlBefore.contains(targetHost)
+                val isAccountCenterTarget = targetHost == "accountscenter.meta.com"
                 val hostMatched = targetHost.isBlank() ||
                     currentUrl.contains(targetHost) ||
-                    (isMetaFamilyTarget && elapsed > 5_500L && !isPageLoading && !sameUrlAsBefore &&
-                        (currentUrl.contains("meta.com") || currentUrl.contains("meta.ai") || currentUrl.contains("facebook.com")))
+                    (isMetaFamilyTarget && !isAccountCenterTarget && elapsed > 5_500L && !isPageLoading && !sameUrlAsBefore &&
+                        (currentUrl.contains("meta.com") || currentUrl.contains("meta.ai") || currentUrl.contains("facebook.com"))) ||
+                    (isAccountCenterTarget && elapsed > 10_500L && !isPageLoading && !sameUrlAsBefore &&
+                        currentUrl.contains("auth.meta.com"))
                 val pathMatched = targetPathSeg.isBlank() ||
                     currentUrl.contains(targetPathSeg) ||
                     (currentUrl.contains(targetHost) && !isPageLoading && elapsed > 380L) ||
@@ -3277,13 +3280,17 @@ class WebViewAutomationEngine(
                   if (single) {
                     scrollIfOffscreen(single);
                     safeFocusNoScroll(single);
-                    try {
-                      var dt = new DataTransfer();
-                      dt.setData('text/plain', otp);
-                      single.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
-                    } catch(e) {}
+                    var existing = String(single.value || '').trim();
+                    if (existing && existing !== otp) {
+                      setVal(single, '');
+                    }
+                    setVal(single, otp);
                     if (String(single.value || '').trim() !== otp) {
-                      setVal(single, otp);
+                      try {
+                        var dt = new DataTransfer();
+                        dt.setData('text/plain', otp);
+                        single.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+                      } catch(e) {}
                     }
                     return JSON.stringify({ ok: String(single.value || '').trim() === otp, count: allInputs.length, mode: 'single' });
                   }
@@ -4081,62 +4088,155 @@ class WebViewAutomationEngine(
               };
               var extractFromStr = function(str, strictToken) {
                 if (!str) return null;
-                var otpMatch = str.match(/[?&]secret=([A-Za-z2-7=]{16,128})/i);
-                if (otpMatch && otpMatch[1]) return otpMatch[1];
-                var lines = String(str).split(/\r?\n/);
+                var raw = String(str).replace(/\u00A0/g, ' ');
+                var otpMatch = raw.match(/[?&]secret=([A-Za-z2-7=]{16,128})/i);
+                if (otpMatch && otpMatch[1]) return otpMatch[1].toUpperCase();
+
+                var best = null;
+                var consider = function(cand) {
+                  if (!cand) return;
+                  var up = String(cand).replace(/[^A-Za-z2-7]/g, '').toUpperCase();
+                  if (up.length < 16) return;
+                  if (!best || up.length > best.length) best = up;
+                };
+
+                // Collapse wrapped lines near setup key (e.g. 32-char key split across 2 rows)
+                var collapsed = raw.replace(/copy\s*(?:setup\s*)?key/gi, ' ').replace(/\r?\n+/g, ' ');
+                var upperGrouped = collapsed.match(/[A-Z2-7]{4}(?:[ \t-]+[A-Z2-7]{4}){3,15}/g);
+                if (upperGrouped) {
+                  for (var gi = 0; gi < upperGrouped.length; gi++) {
+                    var gUp = upperGrouped[gi].replace(/[^A-Z2-7]/g, '');
+                    if (!strictToken || /[2-7]/.test(gUp) || gUp.length >= 24) {
+                      consider(upperGrouped[gi]);
+                    }
+                  }
+                }
+                if (!strictToken) {
+                  var anyGrouped = collapsed.match(/[A-Za-z2-7]{4}(?:[ \t-]+[A-Za-z2-7]{4}){3,15}/g);
+                  if (anyGrouped) {
+                    for (var ai = 0; ai < anyGrouped.length; ai++) {
+                      var aUp = anyGrouped[ai].replace(/[^A-Za-z2-7]/g, '').toUpperCase();
+                      if (/[2-7]/.test(aUp) || anyGrouped[ai] === anyGrouped[ai].toUpperCase()) {
+                        consider(anyGrouped[ai]);
+                      }
+                    }
+                  }
+                }
+                if (best) return best;
+
+                var lines = raw.split(/\r?\n/);
                 for (var li = 0; li < lines.length; li++) {
                   var line = lines[li].trim();
                   if (!line) continue;
                   var low = line.toLowerCase();
                   if (low === 'copy' || low === 'copy key' || low.includes('copy key')) {
-                    line = line.replace(/copy\s*key/gi, '').trim();
+                    line = line.replace(/copy\s*(?:setup\s*)?key/gi, '').trim();
                   }
                   if (!line) continue;
                   var grouped = line.match(/\b([A-Z2-7]{4}(?:[ \t-]+[A-Z2-7]{4}){3,15})\b/);
-                  if (grouped && grouped[1]) return grouped[1];
+                  if (grouped && grouped[1]) consider(grouped[1]);
                   var compact = line.match(/\b([A-Z2-7]{16,64})\b/);
                   if (compact && compact[1]) {
                     if (!strictToken || /[2-7]/.test(compact[1]) || compact[1].length >= 24) {
-                      return compact[1];
+                      consider(compact[1]);
+                    }
+                  } else if (!strictToken) {
+                    var lowerCompact = line.match(/\b([A-Za-z2-7]{16,64})\b/);
+                    if (lowerCompact && lowerCompact[1] && /[2-7]/.test(lowerCompact[1])) {
+                      consider(lowerCompact[1]);
                     }
                   }
                 }
-                return null;
+                return best;
+              };
+
+              var bestCandidate = null;
+              var keepBest = function(cand) {
+                if (!cand) return;
+                var up = String(cand).replace(/[^A-Za-z2-7]/g, '').toUpperCase();
+                if (up.length < 16) return;
+                if (!bestCandidate || up.length > bestCandidate.length) bestCandidate = up;
               };
 
               // 1) otpauth links or attributes
               var otpNodes = queryDeep('a[href*="otpauth://"], [data-otpauth]');
               for (var i = 0; i < otpNodes.length; i++) {
                 var raw = otpNodes[i].getAttribute('href') || otpNodes[i].getAttribute('data-otpauth') || '';
-                var hit = extractFromStr(raw, false);
-                if (hit) return hit;
+                keepBest(extractFromStr(raw, false));
               }
+              if (bestCandidate) return bestCandidate;
 
-              // 2) Read-only inputs or leaf nodes inside container near "Copy key" button (excluding button text itself)
+              // 2) Inspect container around "Copy key" button AND capture clipboard write on Copy key tap
               var btns = queryDeep('button, [role="button"], a').filter(function(b) {
                 if (!isVisible(b)) return false;
                 var t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
-                return t === 'copy key' || t.includes('copy key') || t === 'copy';
+                return t === 'copy key' || t.includes('copy key') || t === 'copy setup key' || t === 'copy';
               });
               for (var b = 0; b < btns.length; b++) {
                 var p = btns[b].parentElement;
-                for (var d = 0; d < 4 && p; d++) {
+                for (var d = 0; d < 5 && p; d++) {
                   var ins = p.querySelectorAll ? Array.from(p.querySelectorAll('input, textarea')) : [];
                   for (var k = 0; k < ins.length; k++) {
-                    var ihit = extractFromStr(ins[k].value || '', false);
-                    if (ihit) return ihit;
+                    keepBest(extractFromStr(ins[k].value || '', false));
                   }
                   var leaves = p.querySelectorAll ? Array.from(p.querySelectorAll('code, pre, strong, b, span, div, p')) : [];
                   for (var l = 0; l < leaves.length; l++) {
                     if (isButtonLike(leaves[l])) continue;
-                    var ltxt = (leaves[l].textContent || '').trim();
-                    if (!ltxt || ltxt.length > 120) continue;
-                    var lhit = extractFromStr(ltxt, true);
-                    if (lhit) return lhit;
+                    var ltxt = (leaves[l].innerText || leaves[l].textContent || '').trim();
+                    if (!ltxt || ltxt.length > 220) continue;
+                    keepBest(extractFromStr(ltxt, false));
                   }
                   p = p.parentElement;
                 }
               }
+
+              // Intercept Copy key clipboard payload (gives exact full key Meta holds in state)
+              if (btns.length > 0 && (!bestCandidate || bestCandidate.length < 24)) {
+                var clipCaptured = null;
+                var origWrite = null;
+                var origExec = null;
+                try {
+                  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    origWrite = navigator.clipboard.writeText;
+                    try {
+                      navigator.clipboard.writeText = function(txt) {
+                        clipCaptured = String(txt || '');
+                        return Promise.resolve();
+                      };
+                    } catch(e) {
+                      try {
+                        Object.defineProperty(navigator.clipboard, 'writeText', {
+                          configurable: true,
+                          value: function(txt) { clipCaptured = String(txt || ''); return Promise.resolve(); }
+                        });
+                      } catch(e2) {}
+                    }
+                  }
+                  if (typeof document.execCommand === 'function') {
+                    origExec = document.execCommand;
+                    document.execCommand = function(cmd) {
+                      if (String(cmd || '').toLowerCase() === 'copy') {
+                        try {
+                          var sel = window.getSelection ? String(window.getSelection() || '') : '';
+                          if (sel) clipCaptured = sel;
+                          var act = document.activeElement;
+                          if (!clipCaptured && act && typeof act.value === 'string' && act.value) clipCaptured = act.value;
+                        } catch(e) {}
+                        return true;
+                      }
+                      return origExec.apply(document, arguments);
+                    };
+                  }
+                  try { btns[0].click(); } catch(e) {}
+                } finally {
+                  try { if (navigator.clipboard && origWrite) navigator.clipboard.writeText = origWrite; } catch(e) {}
+                  try { if (origExec) document.execCommand = origExec; } catch(e) {}
+                }
+                if (clipCaptured) {
+                  keepBest(extractFromStr(clipCaptured, false));
+                }
+              }
+              if (bestCandidate) return bestCandidate;
 
               // 3) All inputs, code/pre, and leaf text nodes (using raw textContent & skipping buttons)
               var fields = queryDeep('input, textarea, code, pre, strong, b, span, div, p').filter(function(n) {
@@ -4145,22 +4245,20 @@ class WebViewAutomationEngine(
               for (var f = 0; f < fields.length; f++) {
                 var el = fields[f];
                 if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-                  var vhit = extractFromStr(el.value || '', true);
-                  if (vhit) return vhit;
+                  keepBest(extractFromStr(el.value || '', true));
                   continue;
                 }
-                if (el.children && el.children.length > 3) continue;
-                var txt = (el.textContent || '').trim();
-                if (!txt || txt.length > 160) continue;
-                var mhit = extractFromStr(txt, true);
-                if (mhit) return mhit;
+                if (el.children && el.children.length > 10) continue;
+                var txt = (el.innerText || el.textContent || '').trim();
+                if (!txt || txt.length > 220) continue;
+                keepBest(extractFromStr(txt, true));
               }
+              if (bestCandidate) return bestCandidate;
 
-              // 4) Full body text fallback line-by-line
+              // 4) Full body text fallback
               var bodyTxt = (document.body && document.body.innerText) || '';
-              var bhit = extractFromStr(bodyTxt, true);
-              if (bhit) return bhit;
-              return null;
+              keepBest(extractFromStr(bodyTxt, true));
+              return bestCandidate;
             })();
             """.trimIndent()
         )?.takeIf { it.isNotBlank() && it != "null" } ?: return null
@@ -5535,7 +5633,14 @@ class WebViewAutomationEngine(
                   meta.includes('code') || meta.includes('otp') || meta.includes('digit');
               };
               var inputs = queryDeep('input:not([type="hidden"]):not([type="password"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="search"]):not([type="file"])')
-                .filter(function(el) { return isVis(el) && !el.disabled && !el.readOnly && !isOtpField(el); });
+                .filter(function(el) {
+                  if (!isVis(el) || el.disabled || el.readOnly || isOtpField(el)) return false;
+                  var role = (el.getAttribute('role') || '').toLowerCase();
+                  if (role === 'textbox' || role === 'searchbox' || role === 'combobox') return false;
+                  var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '')).toLowerCase();
+                  if (meta.includes('ask') || meta.includes('message') || meta.includes('prompt') || meta.includes('chat')) return false;
+                  return true;
+                });
               if (inputs.length === 0) return JSON.stringify({ visible: false });
               var editContext = body.includes('edit mobile number') ||
                 body.includes('edit email') ||
@@ -6510,6 +6615,64 @@ class WebViewAutomationEngine(
         )
     }
 
+    private suspend fun openAccountsCenterFromMetaQuestIfNeeded(
+        targetUrl: String,
+        onLog: (String, Boolean) -> Unit
+    ) {
+        withContext(Dispatchers.Main) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
+        navigateAndWait(targetUrl, 25L)
+        if (getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
+            return
+        }
+
+        // If accountscenter.meta.com bounced back to Meta Quest (auth.meta.com), try Meta Quest's drawer Accounts Center link or root Accounts Center
+        val clickedDrawerLink = evalJsJson(
+            """
+            (function() {
+              var isVis = function(el) {
+                if (!el || !el.isConnected) return false;
+                var st = window.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+                var r = el.getBoundingClientRect();
+                return r && r.width > 12 && r.height > 12;
+              };
+              var ac = Array.from(document.querySelectorAll('a, button, [role="button"]')).find(function(el) {
+                if (!isVis(el)) return false;
+                var t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                var h = (el.getAttribute('href') || '').toLowerCase();
+                return h.includes('accountscenter.meta.com') || t === 'accounts center' || t === 'account center';
+              });
+              if (ac) { ac.click(); return JSON.stringify({ clickedAc: true, clickedMenu: false }); }
+              var menu = Array.from(document.querySelectorAll('button, [role="button"]')).find(function(el) {
+                if (!isVis(el)) return false;
+                var al = ((el.getAttribute('aria-label') || '') + ' ' + (el.title || '')).toLowerCase();
+                var r = el.getBoundingClientRect();
+                return al.includes('menu') || al.includes('navigation') || (!!el.querySelector('svg') && r.left < window.innerWidth * 0.25 && r.top < window.innerHeight * 0.25);
+              });
+              if (menu) { menu.click(); return JSON.stringify({ clickedAc: false, clickedMenu: true }); }
+              return JSON.stringify({ clickedAc: false, clickedMenu: false });
+            })();
+            """.trimIndent()
+        )
+        if (clickedDrawerLink?.optBoolean("clickedMenu") == true) {
+            waitTick(180L)
+            runCatching { clickElement(listOf("Accounts Center", "Account Center", "a[href*=\"accountscenter.meta.com\"]"), 650L) }
+            waitTick(350L)
+        } else if (clickedDrawerLink?.optBoolean("clickedAc") == true) {
+            waitTick(350L)
+        }
+
+        if (!getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
+            onLog("Syncing Accounts Center session before opening setup...", false)
+            navigateAndWait("https://accountscenter.meta.com/", 25L)
+        }
+        if (!getWebViewUrl().contains(targetUrl.substringAfter("accountscenter.meta.com"), ignoreCase = true)) {
+            navigateAndWait(targetUrl, 25L)
+        }
+    }
+
     private suspend fun runReloginAndCheckpointFlow(
         ctx: CycleContext,
         logOutFirst: Boolean,
@@ -6570,10 +6733,7 @@ class WebViewAutomationEngine(
                         else "Meta session verified — opening 2FA & phone setup immediately...",
                         false
                     )
-                    navigateAndWait(targetUrlAfter, 20L)
-                    if (!getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
-                        navigateAndWait(targetUrlAfter, 25L)
-                    }
+                    openAccountsCenterFromMetaQuestIfNeeded(targetUrlAfter, onLog)
                 } else {
                     onLog("Accounts Center 2FA ready — continuing immediately...", false)
                 }
@@ -7390,19 +7550,32 @@ class WebViewAutomationEngine(
                 val curUrl = getWebViewUrl().lowercase()
                 val alreadyIn2Fa = curUrl.contains("accountscenter.meta.com") &&
                     waitForElement(
-                        listOf("Get started", "Text message (SMS) or WhatsApp", "Text message (SMS)", "SMS or WhatsApp"),
+                        listOf("Get started", "Add additional method", "Additional methods", "Add a method", "Text message (SMS) or WhatsApp", "Text message (SMS)", "SMS or WhatsApp"),
                         85L
                     ) != null
                 if (!alreadyIn2Fa) {
-                    onLog("Opening https://auth.meta.com/?waterfall_id immediately for account login & verification...", false)
-                    runReloginAndCheckpointFlow(
-                        ctx = ctx,
-                        logOutFirst = true,
-                        targetUrlAfter = twoFaUrl,
-                        onStepChanged = onStepChanged,
-                        onLog = onLog
-                    )
-                    onStepChanged(AutomationStep.OPEN_2FA_URL)
+                    val reloginSt = if (curUrl.contains("auth.meta.com") || curUrl.contains("accountscenter.meta.com") || curUrl.contains("checkpoint")) {
+                        classifyReloginState()
+                    } else null
+                    val alreadyQuestOrAc = reloginSt?.optBoolean("isQuest") == true ||
+                        reloginSt?.optBoolean("isAccountsCenter") == true ||
+                        curUrl.contains("accountscenter.meta.com")
+                    if (alreadyQuestOrAc) {
+                        onLog("Meta Quest / Accounts Center session active — opening 2FA & phone setup immediately...", false)
+                        openAccountsCenterFromMetaQuestIfNeeded(twoFaUrl, onLog)
+                    } else {
+                        val onAuthMidFlow = (curUrl.contains("auth.meta.com") || curUrl.contains("checkpoint")) &&
+                            reloginSt?.optBoolean("isChooser") != true
+                        onLog("Opening https://auth.meta.com/?waterfall_id immediately for account login & verification...", false)
+                        runReloginAndCheckpointFlow(
+                            ctx = ctx,
+                            logOutFirst = !onAuthMidFlow,
+                            targetUrlAfter = twoFaUrl,
+                            onStepChanged = onStepChanged,
+                            onLog = onLog
+                        )
+                        onStepChanged(AutomationStep.OPEN_2FA_URL)
+                    }
                 }
             }
 
@@ -7437,17 +7610,27 @@ class WebViewAutomationEngine(
                         return
                     }
                     val uNow = getWebViewUrl().lowercase()
-                    if (uNow.contains("auth.meta.com")) {
+                    if (uNow.contains("auth.meta.com") || uNow.contains("checkpoint")) {
                         val reloginSt = classifyReloginState()
                         if (reloginSt?.optBoolean("isQuest") == true) {
-                            onLog("Meta Quest session active — opening 2FA setup...", false)
-                            navigateAndWait("https://accountscenter.meta.com/password_and_security/two_factor", 25L)
+                            onLog("Meta Quest | LOG OUT active — opening 2FA setup...", false)
+                            openAccountsCenterFromMetaQuestIfNeeded("https://accountscenter.meta.com/password_and_security/two_factor", onLog)
                             waitTick(60L)
                             continue
                         }
+                        onLog("2FA session requires Meta re-login — continuing on auth.meta.com...", false)
+                        runReloginAndCheckpointFlow(
+                            ctx = ctx,
+                            logOutFirst = reloginSt?.optBoolean("isChooser") == true,
+                            targetUrlAfter = "https://accountscenter.meta.com/password_and_security/two_factor",
+                            onStepChanged = onStepChanged,
+                            onLog = onLog
+                        )
+                        onStepChanged(AutomationStep.CLICK_GET_STARTED)
+                        deadline = System.currentTimeMillis() + LONG_POLL_MS
+                        continue
                     }
-                    if (uNow.contains("auth.meta.com") ||
-                        isMetaAccountChooserPage() ||
+                    if (isMetaAccountChooserPage() ||
                         isVerificationSelfieScreen() ||
                         isConfirmHumanScreen() ||
                         isCaptchaChallengeActive() ||
@@ -7459,7 +7642,7 @@ class WebViewAutomationEngine(
                         onLog("2FA session requires Meta re-login — opening https://auth.meta.com/?waterfall_id...", false)
                         runReloginAndCheckpointFlow(
                             ctx = ctx,
-                            logOutFirst = true,
+                            logOutFirst = isMetaAccountChooserPage(),
                             targetUrlAfter = "https://accountscenter.meta.com/password_and_security/two_factor",
                             onStepChanged = onStepChanged,
                             onLog = onLog
@@ -7481,9 +7664,9 @@ class WebViewAutomationEngine(
                             continue
                         }
                     }
-                    val startBtn = waitForElement(listOf("Get started"), 60L)
+                    val startBtn = waitForElement(listOf("Get started", "Add additional method", "Additional methods", "Add a method", "Set up two-factor authentication"), 60L)
                     if (startBtn != null) {
-                        val startClick = runCatching { clickElement(listOf("Get started"), 850L) }.getOrNull()
+                        val startClick = runCatching { clickElement(listOf(startBtn, "Get started"), 850L) }.getOrNull()
                         waitTick(100L)
                         if (waitForElement(smsMethodTargets + phoneTargets, 70L) == null && startClick != null) {
                             val cx = startClick.optDouble("cx", -1.0)
@@ -7499,8 +7682,11 @@ class WebViewAutomationEngine(
                     }
                     val accountCardTargets = listOfNotNull(
                         ctx.username.takeIf { it.isNotBlank() },
+                        ctx.username.takeIf { it.isNotBlank() }?.let { "@$it" },
                         ctx.displayName.takeIf { it.isNotBlank() },
-                        "Meta account"
+                        ctx.email.takeIf { it.isNotBlank() },
+                        "Meta account",
+                        "Meta Horizon"
                     )
                     val card = if (accountCardTargets.isNotEmpty()) waitForElement(accountCardTargets, 60L) else null
                     if (card != null) {
@@ -7516,6 +7702,12 @@ class WebViewAutomationEngine(
                                 waitTick(100L)
                             }
                         }
+                        continue
+                    }
+                    val navTargets = waitForElement(listOf("Two-factor authentication", "Password and security"), 55L)
+                    if (navTargets != null) {
+                        runCatching { clickElement(listOf(navTargets), 750L) }
+                        waitTick(110L)
                         continue
                     }
                     waitTick(45L)
@@ -7768,12 +7960,12 @@ class WebViewAutomationEngine(
         when (step) {
             AutomationStep.OPEN_CONTACT_POINTS -> {
                 onLog("Opening Contact Info...", false)
-                navigateAndWait("https://accountscenter.meta.com/personal_info/contact_points", 35L)
+                openAccountsCenterFromMetaQuestIfNeeded("https://accountscenter.meta.com/personal_info/contact_points", onLog)
             }
 
             AutomationStep.CLICK_ADD_CONTACT -> {
                 val addMobileTargets = listOf("Add mobile number", "Add a mobile number", "Add phone number", "Add a phone number")
-                val addContactTargets = listOf("Add new contact info", "Add new contact", "Add a new contact", "Add contact info", "Add contact")
+                val addContactTargets = listOf("Add new contact info", "Add new contact", "Add a new contact", "Add contact info", "Add contact", "Personal details")
                 val deadline = System.currentTimeMillis() + LONG_POLL_MS
                 while (System.currentTimeMillis() < deadline) {
                     checkNotStopped()
@@ -8230,8 +8422,11 @@ class WebViewAutomationEngine(
 
                     val accountCardTargets = listOfNotNull(
                         ctx.username.takeIf { it.isNotBlank() },
+                        ctx.username.takeIf { it.isNotBlank() }?.let { "@$it" },
                         ctx.displayName.takeIf { it.isNotBlank() },
-                        "Meta account"
+                        ctx.email.takeIf { it.isNotBlank() },
+                        "Meta account",
+                        "Meta Horizon"
                     )
                     val card = if (accountCardTargets.isNotEmpty()) waitForElement(accountCardTargets, 55L) else null
                     if (card != null) {
@@ -8258,8 +8453,8 @@ class WebViewAutomationEngine(
 
             AutomationStep.VERIFY_AUTH_APP_2FA -> {
                 if (ctx.twoFactorEnabled) return
-                val secret = ctx.twoFactorKey
-                if (secret.isBlank()) {
+                var activeSecret = ctx.twoFactorKey
+                if (activeSecret.isBlank()) {
                     throw IllegalStateException("Missing 2FA secret key before verification")
                 }
                 val doneTargets = listOf(
@@ -8272,6 +8467,16 @@ class WebViewAutomationEngine(
                     "is turned on",
                     "Recovery codes",
                     "Backup codes"
+                )
+                val rejectTargets = listOf(
+                    "not able to authenticate",
+                    "can't proceed",
+                    "Check the code",
+                    "Invalid code",
+                    "didn't match",
+                    "doesn't match",
+                    "incorrect",
+                    "Please try again"
                 )
                 val codeInputSelectors = listOf(
                     "input[aria-label*=\"Enter code\" i]",
@@ -8287,8 +8492,12 @@ class WebViewAutomationEngine(
                     "input[type=\"number\"]",
                     "input[type=\"text\"]"
                 )
-                val deadline = System.currentTimeMillis() + 48_000L
+                val submitBtnTargets = listOf("Next", "Continue", "Confirm", "Verify", "Submit", "Done", "button[type=\"submit\"]")
+                val deadline = System.currentTimeMillis() + 55_000L
                 var lastSubmittedTotp = ""
+                var lastSubmitAtMs = 0L
+                var rejectedTotp = ""
+                var rejectCount = 0
                 var submittedOnce = false
                 while (System.currentTimeMillis() < deadline) {
                     checkNotStopped()
@@ -8299,7 +8508,7 @@ class WebViewAutomationEngine(
                             runCatching { clickElement(listOf(finishBtn), 700L) }
                             waitTick(75L)
                         }
-                        onLog("Authentication app 2FA turned ON (Key: $secret).", false)
+                        onLog("Authentication app 2FA turned ON (Key: $activeSecret).", false)
                         return
                     }
 
@@ -8308,21 +8517,52 @@ class WebViewAutomationEngine(
                         continue
                     }
 
-                    // If still on QR/Key screen, tap "Enter code" button
+                    // If on QR/Key screen, re-verify key (prefer longer key if DOM updated) and tap "Enter code" / "Next"
                     if (waitForElement(listOf("Copy key", "Copy and enter 6-digit code", "Scan this QR code"), 50L) != null) {
+                        val refreshed = extract2FaSecretKeyFromDom()
+                        if (refreshed != null && (refreshed != activeSecret && refreshed.length >= activeSecret.length)) {
+                            activeSecret = refreshed
+                            ctx.twoFactorKey = refreshed
+                            onLog("Refreshed 2FA Secret Key: $refreshed", false)
+                        }
                         runCatching { clickElement(listOf("Enter code", "Next", "Continue", "button[type=\"submit\"]"), 850L) }
-                        waitTick(90L)
+                        waitTick(140L)
                         continue
                     }
 
-                    if (waitForElement(listOf("Check the code", "Invalid code", "didn't match", "doesn't match", "incorrect"), 50L) != null) {
+                    val rejectedHit = waitForElement(rejectTargets, 45L)
+                    if (rejectedHit != null) {
+                        rejectCount++
+                        onLog("Meta rejected 2FA code ($rejectedHit) — preparing fresh TOTP retry #$rejectCount...", true)
+                        rejectedTotp = lastSubmittedTotp
                         lastSubmittedTotp = ""
-                        waitTick(75L)
+                        lastSubmitAtMs = 0L
+                        if (rejectCount >= 2 || rejectedHit.contains("not able", ignoreCase = true) || rejectedHit.contains("proceed", ignoreCase = true)) {
+                            // Navigate back to QR/Setup key screen so Meta resets failed attempt counter and re-verify key
+                            val backed = runCatching {
+                                clickElement(listOf("[aria-label*=\"Back\" i]", "button[aria-label*=\"Back\" i]", "Back"), 550L)
+                            }.isSuccess
+                            if (!backed) {
+                                withContext(Dispatchers.Main) {
+                                    if (webView?.canGoBack() == true) webView?.goBack()
+                                }
+                            }
+                            waitTick(450L)
+                            val refreshed = extract2FaSecretKeyFromDom()
+                            if (refreshed != null && refreshed != activeSecret) {
+                                activeSecret = refreshed
+                                ctx.twoFactorKey = refreshed
+                                onLog("Re-extracted 2FA Secret Key: $refreshed", false)
+                            }
+                        } else {
+                            waitTick(250L)
+                        }
+                        continue
                     }
 
                     if (waitForElement(listOf("input[type=\"password\"]"), 50L) != null && fillPasswordFieldIfVisible()) {
                         runCatching { clickElement(listOf("Continue", "Next", "Submit", "button[type=\"submit\"]"), 800L) }
-                        waitTick(90L)
+                        waitTick(120L)
                         continue
                     }
 
@@ -8341,42 +8581,68 @@ class WebViewAutomationEngine(
                             waitForElement(listOf("Get your code", "Connect device", "Copy key"), 50L) == null
                         ) {
                             ctx.twoFactorEnabled = true
-                            onLog("Authentication app 2FA verified and active (Key: $secret).", false)
+                            onLog("Authentication app 2FA verified and active (Key: $activeSecret).", false)
                             return
                         }
                         runCatching { clickElement(listOf("Enter code", "Next", "Continue", "Done", "Finish", "button[type=\"submit\"]"), 700L) }
-                        waitTick(80L)
+                        waitTick(120L)
                         continue
                     }
 
-                    val remSec = TotpGenerator.secondsRemainingInWindow()
-                    if (remSec <= 3L) {
+                    var remSec = TotpGenerator.secondsRemainingInWindow()
+                    if (remSec <= 5L) {
                         val waitMs = (remSec + 1L) * 1000L
                         onLog("Waiting ${remSec + 1}s for fresh 2FA TOTP window...", false)
                         waitTick(waitMs)
+                        remSec = TotpGenerator.secondsRemainingInWindow()
                     }
-                    val totp = TotpGenerator.generateTotp(secret)
-                    val submitBtnTargets = listOf("Next", "Continue", "Confirm", "Verify", "Submit", "Done", "button[type=\"submit\"]")
+                    var totp = TotpGenerator.generateTotp(activeSecret)
+                    if (totp == rejectedTotp && totp.isNotBlank()) {
+                        val waitMs = ((remSec + 1L).coerceAtLeast(1L)) * 1000L
+                        onLog("Waiting ${waitMs / 1000L}s for next TOTP window after rejection...", false)
+                        waitTick(waitMs)
+                        totp = TotpGenerator.generateTotp(activeSecret)
+                    }
+
+                    val nowMs = System.currentTimeMillis()
                     if (totp != lastSubmittedTotp) {
                         fillOtpCode(totp)
                         lastSubmittedTotp = totp
                         submittedOnce = true
                         onLog("Entered 2FA TOTP code: $totp", false)
                         val verifyClick = runCatching { clickElement(submitBtnTargets, 900L) }.getOrNull()
-                        waitTick(110L)
-                        if (verifyClick != null && waitForElement(doneTargets, 65L) == null && waitForElement(codeInputSelectors, 55L) != null) {
-                            val cx = verifyClick.optDouble("cx", -1.0)
-                            val cy = verifyClick.optDouble("cy", -1.0)
-                            val iw = verifyClick.optDouble("iw", 0.0)
-                            val ih = verifyClick.optDouble("ih", 0.0)
+                        lastSubmitAtMs = System.currentTimeMillis()
+
+                        // Wait calmly for Meta GraphQL response without spamming Next clicks
+                        val waitResponseDeadline = lastSubmitAtMs + 2_600L
+                        var sawOutcome = false
+                        while (System.currentTimeMillis() < waitResponseDeadline) {
+                            checkNotStopped()
+                            if (waitForElement(doneTargets, 45L) != null || waitForElement(rejectTargets, 45L) != null) {
+                                sawOutcome = true
+                                break
+                            }
+                            if (waitForElement(codeInputSelectors, 45L) == null) {
+                                sawOutcome = true
+                                break
+                            }
+                            waitTick(85L)
+                        }
+                        if (!sawOutcome && verifyClick != null && waitForElement(doneTargets, 45L) == null && waitForElement(rejectTargets, 45L) == null) {
+                            val fresh = measureElementCenter(submitBtnTargets)?.takeIf { it.optBoolean("ok") } ?: verifyClick
+                            val cx = fresh.optDouble("cx", -1.0)
+                            val cy = fresh.optDouble("cy", -1.0)
+                            val iw = fresh.optDouble("iw", 0.0)
+                            val ih = fresh.optDouble("ih", 0.0)
                             if (cx > 0 && cy > 0 && iw > 0 && ih > 0) {
                                 tapWebViewAtCssPoint(cx, cy, iw, ih)
-                                waitTick(100L)
+                                lastSubmitAtMs = System.currentTimeMillis()
+                                waitTick(180L)
                             }
                         }
-                    } else {
+                    } else if (nowMs - lastSubmitAtMs >= 2_800L) {
                         val verifyClick = runCatching { clickElement(submitBtnTargets, 650L) }.getOrNull()
-                        waitTick(90L)
+                        lastSubmitAtMs = System.currentTimeMillis()
                         if (verifyClick != null && waitForElement(doneTargets, 65L) == null && waitForElement(codeInputSelectors, 55L) != null) {
                             val cx = verifyClick.optDouble("cx", -1.0)
                             val cy = verifyClick.optDouble("cy", -1.0)
@@ -8386,6 +8652,9 @@ class WebViewAutomationEngine(
                                 tapWebViewAtCssPoint(cx, cy, iw, ih)
                             }
                         }
+                        waitTick(250L)
+                    } else {
+                        waitTick(90L)
                     }
                 }
                 throw IllegalStateException("Timed out waiting for Authentication app 2FA confirmation")
@@ -8698,7 +8967,7 @@ class WebViewAutomationEngine(
                         waitForElement(listOf("Authentication app", "Enter the 6-digit code", "Enter code", "input[autocomplete=\"one-time-code\"]"), 75L) != null
                     ) {
                         val rem = TotpGenerator.secondsRemainingInWindow()
-                        if (rem <= 3L) waitTick((rem + 1L) * 1000L)
+                        if (rem <= 5L) waitTick((rem + 1L) * 1000L)
                         val totp = TotpGenerator.generateTotp(ctx.twoFactorKey)
                         fillOtpCode(totp)
                         runCatching { clickElement(listOf("Continue", "Confirm", "Verify", "Log in", "Next", "button[type=\"submit\"]"), 850L) }

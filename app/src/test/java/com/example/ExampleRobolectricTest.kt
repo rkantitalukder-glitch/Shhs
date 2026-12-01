@@ -419,4 +419,16 @@ class ExampleRobolectricTest {
             )
         )
     }
+
+    @Test
+    fun `totp generator matches RFC 6238 vectors and sanitizes wrapped 32-char secrets`() {
+        // RFC 6238 SHA-1 test vector for ASCII "12345678901234567890" (Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+        val rfcSecret = "GEZD GNBV\u00A0GY3T QOJQ\nGEZD GNBV GY3T QOJQ"
+        assertTrue(com.example.automation.TotpGenerator.isValidBase32Secret(rfcSecret))
+        assertEquals("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", com.example.automation.TotpGenerator.sanitizeSecret(rfcSecret))
+        assertEquals("287082", com.example.automation.TotpGenerator.generateTotp(rfcSecret, 59_000L))
+        assertEquals("081804", com.example.automation.TotpGenerator.generateTotp(rfcSecret, 1_111_111_109_000L))
+        assertEquals("050471", com.example.automation.TotpGenerator.generateTotp(rfcSecret, 1_111_111_111_000L))
+        assertEquals("005924", com.example.automation.TotpGenerator.generateTotp(rfcSecret, 1_234_567_890_000L))
+    }
 }
