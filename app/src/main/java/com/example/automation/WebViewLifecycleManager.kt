@@ -34,7 +34,7 @@ object WebViewLifecycleManager {
     /**
      * Configures a WebView for smooth, memory-safe multi-tab automation:
      * - Native Chromium hardware rendering (LAYER_TYPE_NONE avoids extra GPU FBO blackouts across 4 tabs)
-     * - High render priority & LOAD_NO_CACHE to prevent memory bloat/freeze
+     * - High render priority & standard HTTP cache so 4 tabs share static CDN bundles without stalling
      * - Keeps images enabled so Meta logos & reCAPTCHA challenge tiles always render cleanly
      * - Restricts auto-playing video/audio media to save RAM & CPU
      */
@@ -71,7 +71,7 @@ object WebViewLifecycleManager {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
+            cacheMode = WebSettings.LOAD_DEFAULT
             @Suppress("DEPRECATION")
             setRenderPriority(WebSettings.RenderPriority.HIGH)
             loadsImagesAutomatically = !blockHeavyMedia
@@ -136,7 +136,6 @@ object WebViewLifecycleManager {
                 wv.stopLoading()
                 wv.loadUrl("about:blank")
                 wv.clearHistory()
-                wv.clearCache(true)
                 wv.onPause()
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.removeAllViews()

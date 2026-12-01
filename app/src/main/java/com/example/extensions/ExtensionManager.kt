@@ -37,6 +37,11 @@ class ExtensionManager private constructor(context: Context) {
 
     private val registryLock = Any()
     private val storageLock = Any()
+    private val scriptCacheLock = Any()
+    @Volatile
+    private var cachedDocumentStartScript: String? = null
+    @Volatile
+    private var cachedDocumentStartRevision: Long = -1L
     private val storageCache = ConcurrentHashMap<String, JSONObject>()
     private val kvStore = ConcurrentHashMap<String, String>()
 
@@ -450,6 +455,25 @@ class ExtensionManager private constructor(context: Context) {
         if (tabSpecific) "t${tabIndex}:$extId:$key" else "global:$extId:$key"
 
     fun buildDocumentStartScript(): String {
+        val rev = _revision.value
+        val existing = cachedDocumentStartScript
+        if (existing != null && cachedDocumentStartRevision == rev) {
+            return existing
+        }
+        synchronized(scriptCacheLock) {
+            val revLocked = _revision.value
+            val cachedLocked = cachedDocumentStartScript
+            if (cachedLocked != null && cachedDocumentStartRevision == revLocked) {
+                return cachedLocked
+            }
+            val built = buildDocumentStartScriptUncached()
+            cachedDocumentStartScript = built
+            cachedDocumentStartRevision = revLocked
+            return built
+        }
+    }
+
+    private fun buildDocumentStartScriptUncached(): String {
         val enabledExts = _extensions.value.filter { it.enabled }
         if (enabledExts.isEmpty()) {
             return "(function(){ window.__AT_EXT_BOOTSTRAPPED__ = true; })();"
@@ -669,6 +693,10 @@ class ExtensionManager private constructor(context: Context) {
     }
 
     private fun bumpRevision() {
+        synchronized(scriptCacheLock) {
+            cachedDocumentStartScript = null
+            cachedDocumentStartRevision = -1L
+        }
         _revision.value = _revision.value + 1L
     }
 

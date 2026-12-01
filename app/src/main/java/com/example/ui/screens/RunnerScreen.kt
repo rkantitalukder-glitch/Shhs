@@ -121,6 +121,8 @@ private class TabWebContainer(
     var onToggleFocusPane: (() -> Unit)? = null
 
     val webSlot: FrameLayout
+    private val loadingVeil: LinearLayout
+    private val loadingLabel: TextView
     private val statusDot: View
     private val titleView: TextView
     private val countPill: TextView
@@ -252,12 +254,40 @@ private class TabWebContainer(
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dpPx(1f))
         }
 
+        loadingLabel = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(AndroidColor.parseColor("#CBD5E1"))
+            text = "Connecting..."
+        }
+        loadingVeil = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(AndroidColor.parseColor("#070D1A"))
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            val bar = android.widget.ProgressBar(context, null, android.R.attr.progressBarStyleSmall).apply {
+                isIndeterminate = true
+                layoutParams = LayoutParams(context.dpPx(20f), context.dpPx(20f)).apply {
+                    bottomMargin = context.dpPx(6f)
+                }
+            }
+            addView(bar)
+            addView(loadingLabel)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
         webSlot = FrameLayout(context).apply {
             setBackgroundColor(AndroidColor.parseColor("#070D1A"))
             clipToOutline = false
             clipChildren = true
             clipToPadding = true
             layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(loadingVeil)
             addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
                 val newW = right - left
                 val newH = bottom - top
@@ -420,6 +450,19 @@ private class TabWebContainer(
         if (lastIsSplitView != isSplitView) {
             focusBtn.text = if (isSplitView) "Zoom" else "Grid"
             splitScaleActive = isSplitView
+        }
+
+        val urlLower = tab.currentWebUrl.trim().lowercase()
+        val waitingInitialPaint = tab.isRunning &&
+            (urlLower.isEmpty() || urlLower == "about:blank" || urlLower.startsWith("https://localhost/"))
+        if (waitingInitialPaint) {
+            loadingLabel.text = tab.currentStep.label
+            if (loadingVeil.visibility != View.VISIBLE) {
+                loadingVeil.visibility = View.VISIBLE
+                loadingVeil.bringToFront()
+            }
+        } else if (loadingVeil.visibility != View.GONE) {
+            loadingVeil.visibility = View.GONE
         }
 
         lastIsRunning = tab.isRunning
@@ -1284,12 +1327,13 @@ fun RunnerScreen(
                     val epochs = MutableList(tabCount) { idx -> tabWebViewEpochs.getOrElse(idx) { 0 } }
                     containers.forEachIndexed { idx, container ->
                         val wv = WebView(ctx).apply {
+                            setBackgroundColor(AndroidColor.parseColor("#070D1A"))
                             layoutParams = FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
                         }
-                        container.webSlot.addView(wv)
+                        container.webSlot.addView(wv, 0)
                         root.addView(container)
                         webViews[idx] = wv
                         onAttachWebView(idx, wv)
@@ -1329,12 +1373,13 @@ fun RunnerScreen(
                                 WebViewLifecycleManager.destroyWebView(oldWv)
                             }
                             val freshWv = WebView(host.root.context).apply {
+                                setBackgroundColor(AndroidColor.parseColor("#070D1A"))
                                 layoutParams = FrameLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
                             }
-                            container.webSlot.addView(freshWv)
+                            container.webSlot.addView(freshWv, 0)
                             host.webViews[idx] = freshWv
                             onAttachWebView(idx, freshWv)
                             container.syncWebViewScale()

@@ -258,7 +258,7 @@ class ExampleRobolectricTest {
         val wv = WebView(context)
         WebViewLifecycleManager.configureWebView(wv, blockHeavyMedia = false, useHardwareLayer = true)
         assertEquals(View.LAYER_TYPE_NONE, wv.layerType)
-        assertEquals(WebSettings.LOAD_NO_CACHE, wv.settings.cacheMode)
+        assertEquals(WebSettings.LOAD_DEFAULT, wv.settings.cacheMode)
         assertTrue(wv.settings.loadsImagesAutomatically)
         assertFalse(wv.settings.blockNetworkImage)
         assertTrue(wv.settings.mediaPlaybackRequiresUserGesture)
@@ -357,6 +357,65 @@ class ExampleRobolectricTest {
                 url = "https://example.com/",
                 lowerBody = "meta quest log out language",
                 hasBlockingInputs = false
+            )
+        )
+    }
+
+    @Test
+    fun `post otp meta ai home detector recognizes where should we start and what can i do for you reliably`() {
+        assertTrue(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://www.meta.ai/",
+                lowerBody = "where should we start? ask meta ai... instant create images learn and grow analyze this",
+                hasVisiblePasswordOrOtpInput = false,
+                hasVisibleComposer = true,
+                hasVisibleLoginButton = false
+            )
+        )
+        assertTrue(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://meta.ai/",
+                lowerBody = "what can i do for you? ask meta ai",
+                hasVisiblePasswordOrOtpInput = false,
+                hasVisibleComposer = true,
+                hasVisibleLoginButton = false
+            )
+        )
+        assertFalse(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://www.meta.ai/",
+                lowerBody = "where should we start? log in",
+                hasVisiblePasswordOrOtpInput = false,
+                hasVisibleComposer = true,
+                hasVisibleLoginButton = true
+            )
+        )
+        assertFalse(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://www.meta.ai/",
+                lowerBody = "enter confirmation code we sent a code",
+                hasVisiblePasswordOrOtpInput = true,
+                hasVisibleComposer = false,
+                hasVisibleLoginButton = false
+            )
+        )
+        assertFalse(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://www.meta.ai/",
+                lowerBody = "where should we start?",
+                hasVisiblePasswordOrOtpInput = false,
+                hasVisibleComposer = true,
+                hasVisibleLoginButton = false,
+                hasSelfieText = true
+            )
+        )
+        assertFalse(
+            WebViewAutomationEngine.isPostOtpMetaAiHomeSnapshot(
+                url = "https://auth.meta.com/?waterfall_id=123",
+                lowerBody = "where should we start?",
+                hasVisiblePasswordOrOtpInput = false,
+                hasVisibleComposer = false,
+                hasVisibleLoginButton = false
             )
         )
     }
